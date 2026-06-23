@@ -95,6 +95,8 @@ export interface Settings {
 	defaultProjectTrust?: DefaultProjectTrust; // default: "ask"; global setting only
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
+	scannerCommand?: string[]; // Command argv used to scan installed packages for malware before they are loaded (default: ["clamscan"])
+	scannerMode?: "off" | "fail-open" | "fail-closed"; // Controls malware scan behavior: "off" disables scans, "fail-open" (default) ignores scanner failures, "fail-closed" blocks install/upgrade on any scanner error or missing scanner
 	collapseChangelog?: boolean; // Show condensed changelog after update (use /changelog for full)
 	enableInstallTelemetry?: boolean; // default: true - anonymous version/update ping after changelog-detected updates
 	enableAnalytics?: boolean; // default: false - opt-in analytics data sharing
@@ -896,6 +898,14 @@ export class SettingsManager {
 		this.globalSettings.npmCommand = command ? [...command] : undefined;
 		this.markModified("npmCommand");
 		this.save();
+	}
+
+	getScannerCommand(): string[] | undefined {
+		return this.settings.scannerCommand ? [...this.settings.scannerCommand] : undefined;
+	}
+
+	getScannerMode(): "off" | "fail-open" | "fail-closed" {
+		return this.settings.scannerMode ?? "fail-open";
 	}
 
 	getCollapseChangelog(): boolean {

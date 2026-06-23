@@ -186,6 +186,47 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 
 `npmCommand` is used for all npm package-manager operations, including installs, uninstalls, and dependency installs inside git packages. User-scoped npm packages install under `~/.pi/agent/npm/`; project-scoped npm packages install under `.pi/npm/`. Use argv-style entries exactly as the process should be launched. When `npmCommand` is configured, git package dependency installs use plain `install` to avoid npm-specific flags in wrappers or alternate package managers.
 
+### Malware Scanning
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `scannerCommand` | string[] | `["clamscan"]` | Command argv used to scan installed/updated package directories for malware before they are loaded (e.g., `["clamdscan", "--fdpass"]`) |
+| `scannerMode` | `"off"` \| `"fail-open"` \| `"fail-closed"` | `"fail-open"` | Controls scan behavior: `"off"` disables scans; `"fail-open"` ignores scanner errors and a missing scanner; `"fail-closed"` blocks install/upgrade on any scanner error or missing scanner |
+
+```json
+{
+  "scannerCommand": ["clamscan"],
+  "scannerMode": "fail-closed"
+}
+```
+
+After every npm install, git clone/checkout, and git ref reconciliation, pi scans the freshly written package directory with `scannerCommand --infected --suppress-ok-results <dir>`. clamscan exit codes are interpreted as: `0` clean, `1` virus found, `2` scan error. On a positive detection (`1`), the installed files are removed and the install/upgrade fails, so the package is not registered or loaded. When the scanner binary is missing or the scan errors (`2` or other), `"fail-open"` logs a warning and continues, while `"fail-closed"` removes the installed files and aborts the install/upgrade.
+
+This is a baseline hygiene check against known-signature malware; it is not a sandbox and will not catch novel malicious extension code. See [Security](security.md).
+
+**clamav setup.** clamav ships without a virus database and (on some installs) without a `freshclam.conf`. Before detection works you must fetch signatures with `freshclam`; until then `clamscan` exits with status `2` ("no supported database files"), which under `"fail-closed"` blocks all installs/updates and under `"fail-open"` logs a scanner-error warning and proceeds. Typical first-time setup:
+
+```bash
+# Homebrew example: create a minimal freshclam.conf and fetch signatures
+mkdir -p ~/.pi/clamav-db
+cat > ~/.pi/clamav-freshclam.conf <<'EOF'
+DatabaseDirectory ~/.pi/clamav-db
+DatabaseMirror database.clamav.net
+EOF
+freshclam --config-file=~/.pi/clamav-freshclam.conf
+```
+
+Then point `scannerCommand` at the database so `clamscan` can load it:
+
+```json
+{
+  "scannerCommand": ["clamscan", "--database=~/.pi/clamav-db"],
+  "scannerMode": "fail-closed"
+}
+```
+
+Keep signatures current by running `freshclam` periodically (or run `clamd` and use `["clamdscan", "--fdpass"]` for faster daemon-based scans). The `~` in `--database=` is expanded by your shell only when running `clamscan` directly; pi passes argv entries verbatim, so prefer an absolute path or a path clamav expands itself.
+
 ### Sessions
 
 | Setting | Type | Default | Description |

@@ -1150,6 +1150,7 @@ export class DefaultPackageManager implements PackageManager {
 		const installRoot = this.getNpmInstallRoot(scope, false);
 		this.ensureNpmProject(installRoot);
 		await this.runNpmCommand(this.getNpmInstallArgs(specs, installRoot));
+		await this.scanInstalledPath(installRoot, specs.join(", "));
 	}
 
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {
@@ -1708,6 +1709,92 @@ export class DefaultPackageManager implements PackageManager {
 		return { command, args };
 	}
 
+	private getScannerCommand(): { command: string; args: string[] } | undefined {
+		const mode = this.settingsManager.getScannerMode();
+		if (mode === "off") return undefined;
+		const configured = this.settingsManager.getScannerCommand();
+		const argv = configured && configured.length > 0 ? configured : ["clamscan"];
+		const [command, ...args] = argv;
+		if (!command) return undefined;
+		return { command, args };
+	}
+
+	/**
+	 * Scan a freshly installed/updated package directory for malware before it is loaded.
+	 * clamscan exit codes: 0 = clean, 1 = virus found, 2 = scan error.
+	 * On a positive detection the directory is removed and an error is thrown so the
+	 * install/upgrade fails and the package is not registered. When the scanner binary
+	 * is unavailable or the scan errors, behavior follows scannerMode: "fail-open"
+	 * logs and continues, "fail-closed" removes the directory and throws.
+	 */
+	private async scanInstalledPath(dir: string, source: string): Promise<void> {
+		const scanner = this.getScannerCommand();
+		if (!scanner) return;
+		const mode = this.settingsManager.getScannerMode();
+		const label = `${scanner.command} ${scanner.args.join(" ")} ${dir}`;
+
+		let exitCode: number;
+		try {
+			exitCode = await this.spawnScanner(scanner.command, [
+				...scanner.args,
+				"--infected",
+				"--suppress-ok-results",
+				dir,
+			]);
+		} catch (error) {
+			// Scanner binary missing or failed to spawn.
+			const message = error instanceof Error ? error.message : String(error);
+			if (mode === "fail-closed") {
+				rmSync(dir, { recursive: true, force: true });
+				throw new Error(
+					`Scanner unavailable for ${source}: ${message}; removed and refusing to install (scannerMode: fail-closed)`,
+				);
+			}
+			this.emitProgress({
+				type: "error",
+				action: "install",
+				source,
+				message: `Scanner unavailable, skipping: ${message}`,
+			});
+			return;
+		}
+
+		if (exitCode === 0) return;
+
+		if (exitCode === 1) {
+			rmSync(dir, { recursive: true, force: true });
+			throw new Error(`Scanner flagged ${source} as infected; removed installed files`);
+		}
+
+		// exitCode === 2 or other: scan error.
+		if (mode === "fail-closed") {
+			rmSync(dir, { recursive: true, force: true });
+			throw new Error(
+				`Scanner error for ${source} (${label}): exit ${exitCode}; removed and refusing to install (scannerMode: fail-closed)`,
+			);
+		}
+		this.emitProgress({
+			type: "error",
+			action: "install",
+			source,
+			message: `Scanner error, skipping: ${label} (exit ${exitCode})`,
+		});
+	}
+
+	private spawnScanner(command: string, args: string[]): Promise<number> {
+		return new Promise((resolvePromise, reject) => {
+			const child = this.spawnCommand(command, args, {});
+			child.once("error", (error) => reject(error));
+			child.on("exit", (code, signal) => {
+				if (code !== null) {
+					resolvePromise(code);
+					return;
+				}
+				reject(new Error(`${command} ${args.join(" ")} terminated by signal ${signal ?? "unknown"}`));
+			});
+		});
+	}
+
 	private getPackageManagerName(): string {
 		const npmCommand = this.getNpmCommand();
 		const commandParts = [npmCommand.command, ...npmCommand.args];
@@ -1761,6 +1848,10 @@ export class DefaultPackageManager implements PackageManager {
 		const installRoot = this.getNpmInstallRoot(scope, temporary);
 		this.ensureNpmProject(installRoot);
 		await this.runNpmCommand(this.getNpmInstallArgs([source.spec], installRoot));
+		// Scan only the installed package path so a detection (or fail-closed removal)
+		// does not wipe unrelated packages sharing the install root.
+		const packagePath = this.getManagedNpmInstallPath(source, scope);
+		await this.scanInstalledPath(packagePath, source.spec);
 	}
 
 	private async uninstallNpm(source: NpmSource, scope: SourceScope): Promise<void> {
@@ -1800,6 +1891,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (existsSync(packageJsonPath)) {
 			await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir });
 		}
+		await this.scanInstalledPath(targetDir, source.repo);
 	}
 
 	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
@@ -1844,6 +1936,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (existsSync(packageJsonPath)) {
 			await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir });
 		}
+		await this.scanInstalledPath(targetDir, targetDir);
 	}
 
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string): Promise<void> {

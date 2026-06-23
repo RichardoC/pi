@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { PassThrough } from "node:stream";
@@ -2451,6 +2451,161 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			child.emit("close", 0, null);
 
 			await expect(capturePromise).resolves.toBe("abc123");
+		});
+	});
+
+	describe("malware scanner", () => {
+		function mockScannerExit(code: number | "error"): { child: MockSpawnedProcess; restore: () => void } {
+			const child = new MockSpawnedProcess();
+			const spy = vi.spyOn(packageManager as any, "spawnCommand").mockImplementation(() => {
+				process.nextTick(() => {
+					if (code === "error") {
+						child.emit("error", new Error("ENOENT: clamscan not found"));
+					} else {
+						child.emit("exit", code, null);
+					}
+				});
+				return child;
+			});
+			return { child, restore: () => spy.mockRestore() };
+		}
+
+		function mockNpmInstallCreatesRoot(): ReturnType<typeof vi.spyOn> {
+			return vi.spyOn(packageManager as any, "runCommand").mockImplementation(async (...callArgs: unknown[]) => {
+				const [command, args] = callArgs as [string, string[]];
+				if (command === "npm" && args[0] === "install") {
+					const prefixIdx = args.indexOf("--prefix");
+					const installRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : join(agentDir, "npm");
+					mkdirSync(join(installRoot, "node_modules", "@scope", "pkg"), { recursive: true });
+					writeFileSync(join(installRoot, "node_modules", "@scope", "pkg", "index.js"), "module.exports = 1;");
+				}
+			});
+		}
+
+		it("fail-open: missing scanner logs and completes install", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-open" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			const events: ProgressEvent[] = [];
+			packageManager.setProgressCallback((e) => events.push(e));
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit("error");
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(events.some((e) => e.type === "error" && /Scanner unavailable/.test(e.message ?? ""))).toBe(true);
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+			} finally {
+				restore();
+			}
+		});
+
+		it("fail-closed: missing scanner removes files and throws", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-closed" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit("error");
+			try {
+				await expect(packageManager.install("npm:@scope/pkg")).rejects.toThrow(/Scanner unavailable.*fail-closed/);
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(false);
+			} finally {
+				restore();
+			}
+		});
+
+		it("positive detection removes files and throws", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-open" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit(1);
+			try {
+				await expect(packageManager.install("npm:@scope/pkg")).rejects.toThrow(/infected/);
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(false);
+			} finally {
+				restore();
+			}
+		});
+
+		it("clean scan completes install", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-closed" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit(0);
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+			} finally {
+				restore();
+			}
+		});
+
+		it("fail-open: scan error (exit 2) logs and keeps files", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-open" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			const events: ProgressEvent[] = [];
+			packageManager.setProgressCallback((e) => events.push(e));
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit(2);
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(events.some((e) => e.type === "error" && /Scanner error, skipping/.test(e.message ?? ""))).toBe(
+					true,
+				);
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+			} finally {
+				restore();
+			}
+		});
+
+		it("fail-closed: scan error (exit 2) removes files and throws", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "fail-closed" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const { restore } = mockScannerExit(2);
+			try {
+				await expect(packageManager.install("npm:@scope/pkg")).rejects.toThrow(/Scanner error.*fail-closed/);
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(false);
+			} finally {
+				restore();
+			}
+		});
+
+		it("scanner off does not spawn a scanner", async () => {
+			settingsManager = SettingsManager.inMemory({ scannerMode: "off" });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const spy = vi.spyOn(packageManager as any, "spawnCommand");
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(spy).not.toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		it("uses configured scannerCommand argv", async () => {
+			settingsManager = SettingsManager.inMemory({
+				scannerMode: "fail-closed",
+				scannerCommand: ["clamdscan", "--fdpass"],
+			});
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const seen: { command: string; args: string[] }[] = [];
+			const spy = vi.spyOn(packageManager as any, "spawnCommand").mockImplementation((...callArgs: unknown[]) => {
+				const [command, args] = callArgs as [string, string[]];
+				seen.push({ command, args });
+				const child = new MockSpawnedProcess();
+				process.nextTick(() => child.emit("exit", 0, null));
+				return child;
+			});
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(
+					seen.some(
+						(c) => c.command === "clamdscan" && c.args.includes("--fdpass") && c.args.includes("--infected"),
+					),
+				).toBe(true);
+			} finally {
+				spy.mockRestore();
+			}
 		});
 	});
 });
