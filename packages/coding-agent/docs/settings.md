@@ -191,7 +191,7 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `scannerCommand` | string[] | `["clamscan"]` | Command argv used to scan installed/updated package directories for malware before they are loaded (e.g., `["clamdscan", "--fdpass"]`) |
-| `scannerMode` | `"off"` \| `"fail-open"` \| `"fail-closed"` | `"fail-open"` | Controls scan behavior: `"off"` disables scans; `"fail-open"` ignores scanner errors and a missing scanner; `"fail-closed"` blocks install/upgrade on any scanner error or missing scanner |
+| `scannerMode` | `"off"` \| `"fail-open"` \| `"fail-closed"` | `"off"` | Controls scan behavior: `"off"` disables scans (default, opt-in); `"fail-open"` scans and ignores scanner errors / a missing scanner; `"fail-closed"` scans and blocks install/upgrade on any scanner error or missing scanner |
 
 ```json
 {
@@ -200,7 +200,7 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 }
 ```
 
-After every npm install, git clone/checkout, and git ref reconciliation, pi scans the freshly written package directory with `scannerCommand --infected --suppress-ok-results <dir>`. clamscan exit codes are interpreted as: `0` clean, `1` virus found, `2` scan error. On a positive detection (`1`), the installed files are removed and the install/upgrade fails, so the package is not registered or loaded. When the scanner binary is missing or the scan errors (`2` or other), `"fail-open"` logs a warning and continues, while `"fail-closed"` removes the installed files and aborts the install/upgrade.
+Scanning is **opt-in**: the default `scannerMode` is `"off"`, so no scanner is spawned unless you set `scannerMode` to `"fail-open"` or `"fail-closed"`. Once enabled, after every npm install, git clone/checkout, and git ref reconciliation, pi scans the freshly written package directory with `scannerCommand --infected --suppress-ok-results <dir>`. clamscan exit codes are interpreted as: `0` clean, `1` virus found, `2` scan error. On a positive detection (`1`), the installed files are removed and the install/upgrade fails, so the package is not registered or loaded. When the scanner binary is missing or the scan errors (`2` or other), `"fail-open"` logs a warning and continues, while `"fail-closed"` removes the installed files and aborts the install/upgrade.
 
 This is a baseline hygiene check against known-signature malware; it is not a sandbox and will not catch novel malicious extension code. See [Security](security.md).
 

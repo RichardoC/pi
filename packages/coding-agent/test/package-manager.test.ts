@@ -2568,6 +2568,20 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			}
 		});
 
+		it("default scannerMode is off (no spawn)", async () => {
+			settingsManager = SettingsManager.inMemory({});
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			mockNpmInstallCreatesRoot();
+			const spy = vi.spyOn(packageManager as any, "spawnCommand");
+			try {
+				await packageManager.install("npm:@scope/pkg");
+				expect(spy).not.toHaveBeenCalled();
+				expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
 		it("scanner off does not spawn a scanner", async () => {
 			settingsManager = SettingsManager.inMemory({ scannerMode: "off" });
 			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });

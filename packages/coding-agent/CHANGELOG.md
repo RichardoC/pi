@@ -11,7 +11,6 @@
 ### Added
 
 - Added an experimental first-time setup flow behind `PI_EXPERIMENTAL=1` that asks for a dark/light theme choice (preselecting the detected appearance) and opt-in analytics data sharing on first launch with the default agent directory; opting in stores a `trackingId` in `settings.json`.
-- Added optional malware scanning of installed/updated pi packages before they are loaded. Configure `scannerCommand` (argv-style, default `["clamscan"]`) and `scannerMode` (`"off"`, `"fail-open"` default, or `"fail-closed"`) in `settings.json`. On a positive detection the installed files are removed and the install/upgrade fails. `"fail-closed"` also blocks install/upgrade when the scanner binary is missing or the scan errors. See [Settings](docs/settings.md).
 
 ### Fixed
 
