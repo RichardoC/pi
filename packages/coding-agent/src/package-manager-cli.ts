@@ -15,7 +15,8 @@ import {
 	type SelfUpdatePackageTarget,
 	VERSION,
 } from "./config.ts";
-import type { ExtensionFactory } from "./core/extensions/types.ts";
+import { emitPackageInstallEvent } from "./core/extensions/runner.ts";
+import type { ExtensionFactory, LoadExtensionsResult } from "./core/extensions/types.ts";
 import { DefaultPackageManager } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { DefaultResourceLoader } from "./core/resource-loader.ts";
@@ -480,6 +481,7 @@ export interface PackageCommandRuntimeOptions {
 interface CommandSettingsResult {
 	settingsManager: SettingsManager;
 	projectTrustWarnings: string[];
+	extensionsResult?: LoadExtensionsResult;
 }
 
 function getCommandAppMode(): AppMode {
@@ -498,6 +500,7 @@ async function createCommandSettingsManager(options: {
 	projectTrustOverride?: boolean;
 	useSavedProjectTrustOnly?: boolean;
 	extensionFactories?: ExtensionFactory[];
+	loadPreTrustExtensions?: boolean;
 }): Promise<CommandSettingsResult> {
 	const settingsManager = SettingsManager.create(options.cwd, options.agentDir, { projectTrusted: false });
 	const projectTrustWarnings: string[] = [];
@@ -505,12 +508,25 @@ async function createCommandSettingsManager(options: {
 	if (options.useSavedProjectTrustOnly) {
 		const savedProjectTrusted = trustStore.get(options.cwd) === true;
 		settingsManager.setProjectTrusted(options.projectTrustOverride ?? savedProjectTrusted);
-		return { settingsManager, projectTrustWarnings };
+		const extensionsResult = options.loadPreTrustExtensions
+			? await new DefaultResourceLoader({
+					cwd: options.cwd,
+					agentDir: options.agentDir,
+					settingsManager,
+					extensionFactories: options.extensionFactories,
+				}).loadProjectTrustExtensions()
+			: undefined;
+		for (const error of extensionsResult?.errors ?? []) {
+			projectTrustWarnings.push(`Failed to load extension "${error.path}": ${error.error}`);
+		}
+		return { settingsManager, projectTrustWarnings, extensionsResult };
 	}
 
 	const appMode = getCommandAppMode();
+	const trustRequiringResources =
+		options.projectTrustOverride === undefined && hasTrustRequiringProjectResources(options.cwd);
 	const extensionsResult =
-		options.projectTrustOverride === undefined && hasTrustRequiringProjectResources(options.cwd)
+		trustRequiringResources || options.loadPreTrustExtensions
 			? await new DefaultResourceLoader({
 					cwd: options.cwd,
 					agentDir: options.agentDir,
@@ -537,7 +553,7 @@ async function createCommandSettingsManager(options: {
 		onExtensionError: (message) => projectTrustWarnings.push(message),
 	});
 	settingsManager.setProjectTrusted(projectTrusted);
-	return { settingsManager, projectTrustWarnings };
+	return { settingsManager, projectTrustWarnings, extensionsResult };
 }
 
 export async function handleConfigCommand(
@@ -624,12 +640,14 @@ export async function handlePackageCommand(
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();
 	const writesProjectPackageConfig = (options.command === "install" || options.command === "remove") && options.local;
-	const { settingsManager, projectTrustWarnings } = await createCommandSettingsManager({
+	const loadsExtensions = options.command === "install" || options.command === "update";
+	const { settingsManager, projectTrustWarnings, extensionsResult } = await createCommandSettingsManager({
 		cwd,
 		agentDir,
 		projectTrustOverride: options.projectTrustOverride,
 		useSavedProjectTrustOnly: options.command === "update",
 		extensionFactories: runtimeOptions.extensionFactories,
+		loadPreTrustExtensions: loadsExtensions,
 	});
 	reportProjectTrustWarnings(projectTrustWarnings);
 	if (!settingsManager.isProjectTrusted() && writesProjectPackageConfig) {
@@ -647,6 +665,27 @@ export async function handlePackageCommand(
 			process.stdout.write(chalk.dim(`${event.message}\n`));
 		}
 	});
+
+	// Wire the package_install extension event so user/global (pre-trust) extensions
+	// can gate installs/updates (e.g. malware scanning) before they are committed.
+	if (extensionsResult) {
+		const installCtx = createProjectTrustContext({
+			cwd,
+			mode: getCommandAppMode(),
+			settingsManager,
+			hasUI: getCommandAppMode() === "interactive",
+		});
+		packageManager.setInstallHook(async (event) => {
+			const result = await emitPackageInstallEvent(
+				extensionsResult,
+				{ type: "package_install", ...event },
+				installCtx,
+			);
+			if (result.blocked) {
+				throw new Error(result.reason ?? `Package install blocked by extension: ${event.source}`);
+			}
+		});
+	}
 
 	try {
 		switch (options.command) {

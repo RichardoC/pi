@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1081,6 +1081,65 @@ Content`,
 			vi.spyOn(packageManager as any, "runCommandSync").mockReturnValue("not json");
 
 			expect(packageManager.getInstalledPath("npm:pnpm-pkg", "user")).toBeUndefined();
+		});
+	});
+
+	describe("install hook", () => {
+		function mockNpmInstallCreatesRoot(): ReturnType<typeof vi.spyOn> {
+			return vi.spyOn(packageManager as any, "runCommand").mockImplementation(async (...callArgs: unknown[]) => {
+				const [command, args] = callArgs as [string, string[]];
+				if (command === "npm" && args[0] === "install") {
+					const prefixIdx = args.indexOf("--prefix");
+					const installRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : join(agentDir, "npm");
+					mkdirSync(join(installRoot, "node_modules", "@scope", "pkg"), { recursive: true });
+					writeFileSync(join(installRoot, "node_modules", "@scope", "pkg", "index.js"), "module.exports = 1;");
+				}
+			});
+		}
+
+		it("invokes the hook after install with package info", async () => {
+			const calls: { source: string; path: string; packageType: string; action: string }[] = [];
+			packageManager.setInstallHook(async (event) => {
+				calls.push({
+					source: event.source,
+					path: event.path,
+					packageType: event.packageType,
+					action: event.action,
+				});
+			});
+			mockNpmInstallCreatesRoot();
+			await packageManager.install("npm:@scope/pkg");
+			expect(calls).toHaveLength(1);
+			expect(calls[0].source).toBe("@scope/pkg");
+			expect(calls[0].packageType).toBe("npm");
+			expect(calls[0].action).toBe("install");
+			expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+		});
+
+		it("removes installed files and propagates when the hook throws", async () => {
+			packageManager.setInstallHook(async () => {
+				throw new Error("blocked: infected");
+			});
+			mockNpmInstallCreatesRoot();
+			await expect(packageManager.install("npm:@scope/pkg")).rejects.toThrow("blocked: infected");
+			expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(false);
+		});
+
+		it("does nothing when no hook is set", async () => {
+			mockNpmInstallCreatesRoot();
+			await packageManager.install("npm:@scope/pkg");
+			expect(existsSync(join(agentDir, "npm", "node_modules", "@scope", "pkg"))).toBe(true);
+		});
+
+		it("clears the hook when set to undefined", async () => {
+			const seen: string[] = [];
+			packageManager.setInstallHook(async (event) => {
+				seen.push(event.source);
+			});
+			packageManager.setInstallHook(undefined);
+			mockNpmInstallCreatesRoot();
+			await packageManager.install("npm:@scope/pkg");
+			expect(seen).toEqual([]);
 		});
 	});
 

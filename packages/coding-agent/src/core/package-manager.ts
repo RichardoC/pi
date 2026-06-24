@@ -84,6 +84,28 @@ export interface ProgressEvent {
 
 export type ProgressCallback = (event: ProgressEvent) => void;
 
+/** Information passed to an install hook after a package's files are written. */
+export interface PackageInstallHookEvent {
+	/** Package source string as configured. */
+	source: string;
+	/** Absolute path to the freshly installed/updated package directory. */
+	path: string;
+	/** Install scope. */
+	scope: "user" | "project" | "temporary";
+	/** Source type. */
+	packageType: "npm" | "git";
+	/** `"install"` for a fresh install/clone, `"update"` for a ref reconciliation/upgrade. */
+	action: "install" | "update";
+}
+
+/**
+ * Hook invoked after a package's files are written to disk and its dependencies
+ * are installed, before the install/upgrade is considered complete. If the hook
+ * throws, the installed files are removed and the install/upgrade fails. Used to
+ * wire extension-driven install gates such as malware scanning.
+ */
+export type PackageInstallHook = (event: PackageInstallHookEvent) => Promise<void> | void;
+
 export interface PackageUpdate {
 	source: string;
 	displayName: string;
@@ -113,6 +135,7 @@ export interface PackageManager {
 	addSourceToSettings(source: string, options?: { local?: boolean }): boolean;
 	removeSourceFromSettings(source: string, options?: { local?: boolean }): boolean;
 	setProgressCallback(callback: ProgressCallback | undefined): void;
+	setInstallHook(hook: PackageInstallHook | undefined): void;
 	getInstalledPath(source: string, scope: "user" | "project"): string | undefined;
 }
 
@@ -779,6 +802,7 @@ export class DefaultPackageManager implements PackageManager {
 	private globalNpmRoot: string | undefined;
 	private globalNpmRootCommandKey: string | undefined;
 	private progressCallback: ProgressCallback | undefined;
+	private installHook: PackageInstallHook | undefined;
 
 	constructor(options: PackageManagerOptions) {
 		this.cwd = resolvePath(options.cwd);
@@ -788,6 +812,10 @@ export class DefaultPackageManager implements PackageManager {
 
 	setProgressCallback(callback: ProgressCallback | undefined): void {
 		this.progressCallback = callback;
+	}
+
+	setInstallHook(hook: PackageInstallHook | undefined): void {
+		this.installHook = hook;
 	}
 
 	addSourceToSettings(source: string, options?: { local?: boolean }): boolean {
@@ -859,6 +887,21 @@ export class DefaultPackageManager implements PackageManager {
 
 	private emitProgress(event: ProgressEvent): void {
 		this.progressCallback?.(event);
+	}
+
+	/**
+	 * Invoke the install hook after files are written. If the hook throws, remove
+	 * the installed directory and rethrow so the install/upgrade fails and the
+	 * package is not registered or loaded.
+	 */
+	private async runInstallHook(event: PackageInstallHookEvent, removeOnError: () => void): Promise<void> {
+		if (!this.installHook) return;
+		try {
+			await this.installHook(event);
+		} catch (error) {
+			removeOnError();
+			throw error;
+		}
 	}
 
 	private async withProgress(
@@ -1150,6 +1193,10 @@ export class DefaultPackageManager implements PackageManager {
 		const installRoot = this.getNpmInstallRoot(scope, false);
 		this.ensureNpmProject(installRoot);
 		await this.runNpmCommand(this.getNpmInstallArgs(specs, installRoot));
+		await this.runInstallHook(
+			{ source: specs.join(", "), path: installRoot, scope, packageType: "npm", action: "update" },
+			() => rmSync(installRoot, { recursive: true, force: true }),
+		);
 	}
 
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {
@@ -1761,6 +1808,13 @@ export class DefaultPackageManager implements PackageManager {
 		const installRoot = this.getNpmInstallRoot(scope, temporary);
 		this.ensureNpmProject(installRoot);
 		await this.runNpmCommand(this.getNpmInstallArgs([source.spec], installRoot));
+		// Hook the specific installed package path so a blocked install does not wipe
+		// unrelated packages sharing the npm install root.
+		const packagePath = this.getManagedNpmInstallPath(source, scope);
+		await this.runInstallHook(
+			{ source: source.spec, path: packagePath, scope, packageType: "npm", action: "install" },
+			() => rmSync(packagePath, { recursive: true, force: true }),
+		);
 	}
 
 	private async uninstallNpm(source: NpmSource, scope: SourceScope): Promise<void> {
@@ -1778,12 +1832,13 @@ export class DefaultPackageManager implements PackageManager {
 	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (existsSync(targetDir)) {
+			const hookInfo = { source: source.repo, scope, packageType: "git" as const, action: "install" as const };
 			if (source.ref) {
-				await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
+				await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD", hookInfo);
 				return;
 			}
 			const target = await this.getLocalGitUpdateTarget(targetDir);
-			await this.ensureGitRef(targetDir, target.fetchArgs, target.ref);
+			await this.ensureGitRef(targetDir, target.fetchArgs, target.ref, hookInfo);
 			return;
 		}
 		const gitRoot = this.getGitInstallRoot(scope);
@@ -1800,6 +1855,10 @@ export class DefaultPackageManager implements PackageManager {
 		if (existsSync(packageJsonPath)) {
 			await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir });
 		}
+		await this.runInstallHook(
+			{ source: source.repo, path: targetDir, scope, packageType: "git", action: "install" },
+			() => rmSync(targetDir, { recursive: true, force: true }),
+		);
 	}
 
 	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
@@ -1810,15 +1869,30 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		if (source.ref) {
-			await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
+			await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD", {
+				source: source.repo,
+				scope,
+				packageType: "git",
+				action: "update",
+			});
 			return;
 		}
 
 		const target = await this.getLocalGitUpdateTarget(targetDir);
-		await this.ensureGitRef(targetDir, target.fetchArgs, target.ref);
+		await this.ensureGitRef(targetDir, target.fetchArgs, target.ref, {
+			source: source.repo,
+			scope,
+			packageType: "git",
+			action: "update",
+		});
 	}
 
-	private async ensureGitRef(targetDir: string, fetchArgs: string[], ref: string): Promise<void> {
+	private async ensureGitRef(
+		targetDir: string,
+		fetchArgs: string[],
+		ref: string,
+		hookInfo?: { source: string; scope: SourceScope; packageType: "git"; action: "install" | "update" },
+	): Promise<void> {
 		// Fetch only the ref we will reset to, avoiding unrelated branch/tag noise.
 		await this.runCommand("git", fetchArgs, { cwd: targetDir });
 
@@ -1843,6 +1917,11 @@ export class DefaultPackageManager implements PackageManager {
 		const packageJsonPath = join(targetDir, "package.json");
 		if (existsSync(packageJsonPath)) {
 			await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir });
+		}
+		if (hookInfo) {
+			await this.runInstallHook({ ...hookInfo, path: targetDir }, () =>
+				rmSync(targetDir, { recursive: true, force: true }),
+			);
 		}
 	}
 

@@ -379,6 +379,32 @@ pi.on("resources_discover", async (event, _ctx) => {
 });
 ```
 
+#### package_install
+
+Fired after a package's files are written to disk (and its dependencies installed) but before the install/upgrade is considered complete. Extensions can inspect or scan the directory and block the install by returning `{ block: true }`.
+
+Only user/global and CLI `-e` extensions participate, because project-local extensions are not loaded until after package resolution and the package being installed may be the one that provides them. This mirrors `project_trust`. Put scanning extensions in `~/.pi/agent/extensions/` so they load before `pi install`/`pi update` and startup auto-install.
+
+The handler receives a limited context (`cwd`, `mode`, `hasUI`, `ui`) like `project_trust`, not the full `ExtensionContext`.
+
+```typescript
+pi.on("package_install", async (event, ctx) => {
+  // event.source   - package source string (e.g. "npm:@foo/bar@1.0.0", "git:github.com/user/repo@v1")
+  // event.path     - absolute path to the freshly installed/updated package directory
+  // event.scope    - "user" | "project" | "temporary"
+  // event.packageType - "npm" | "git"
+  // event.action   - "install" | "update"
+
+  // Block the install; pi removes the installed files and fails the install/upgrade.
+  return { block: true, reason: "Scanner flagged package as infected" };
+
+  // Allow the install (default if nothing is returned):
+  return;
+});
+```
+
+A thrown handler is reported as an extension error and does **not** block the install; return `{ block: true }` to block. See [package-scan.ts](../examples/extensions/package-scan.ts) for a clamav-based scanning example.
+
 ### Session Events
 
 See [Session Format](session-format.md) for session storage internals and the SessionManager API.

@@ -15,7 +15,14 @@ import {
 	loadExtensionFromFactory,
 	loadExtensionsCached,
 } from "./extensions/loader.ts";
-import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
+import { emitPackageInstallEvent } from "./extensions/runner.ts";
+import type {
+	Extension,
+	ExtensionFactory,
+	ExtensionRuntime,
+	LoadExtensionsResult,
+	PackageInstallContext,
+} from "./extensions/types.ts";
 import { DefaultPackageManager, type PathMetadata, type ResolvedResource } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
@@ -32,6 +39,8 @@ export interface ResourceExtensionPaths {
 
 export interface ResourceLoaderReloadOptions {
 	resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Promise<boolean>;
+	/** Context for package_install extension events fired during auto-install. */
+	packageInstallContext?: PackageInstallContext;
 }
 
 export interface ResourceLoader {
@@ -347,6 +356,22 @@ export class DefaultResourceLoader implements ResourceLoader {
 			preTrustExtensions = await this.loadProjectTrustExtensions();
 			const projectTrusted = await options.resolveProjectTrust({ extensionsResult: preTrustExtensions });
 			this.settingsManager.setProjectTrusted(projectTrusted);
+		}
+
+		// Wire the package_install extension event so user/global (pre-trust) extensions
+		// can gate auto-installed packages (e.g. malware scanning) before they are loaded.
+		if (preTrustExtensions && options?.packageInstallContext) {
+			const installCtx = options.packageInstallContext;
+			this.packageManager.setInstallHook(async (event) => {
+				const result = await emitPackageInstallEvent(
+					preTrustExtensions,
+					{ type: "package_install", ...event },
+					installCtx,
+				);
+				if (result.blocked) {
+					throw new Error(result.reason ?? `Package install blocked by extension: ${event.source}`);
+				}
+			});
 		}
 
 		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.

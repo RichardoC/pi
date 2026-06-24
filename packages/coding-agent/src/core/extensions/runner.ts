@@ -39,6 +39,9 @@ import type {
 	MessageEndEvent,
 	MessageEndEventResult,
 	MessageRenderer,
+	PackageInstallContext,
+	PackageInstallEvent,
+	PackageInstallEventResult,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -129,6 +132,7 @@ type RunnerEmitEvent = Exclude<
 	| MessageEndEvent
 	| ResourcesDiscoverEvent
 	| InputEvent
+	| PackageInstallEvent
 >;
 
 type SessionBeforeEvent = Extract<
@@ -224,6 +228,42 @@ export async function emitProjectTrustEvent(
 		}
 	}
 	return { errors };
+}
+
+/**
+ * Emit a package_install event to user/global (pre-trust) extensions.
+ *
+ * Runs after a package's files are written to disk. If any handler returns
+ * `{ block: true }`, the install is rejected: the caller is expected to remove
+ * the installed files and fail the install/upgrade. Returns `{ blocked, reason, errors }`.
+ */
+export async function emitPackageInstallEvent(
+	extensionsResult: LoadExtensionsResult,
+	event: PackageInstallEvent,
+	ctx: PackageInstallContext,
+): Promise<{ blocked: boolean; reason?: string; errors: ExtensionError[] }> {
+	const errors: ExtensionError[] = [];
+	for (const ext of extensionsResult.extensions) {
+		const handlers = ext.handlers.get("package_install");
+		if (!handlers || handlers.length === 0) continue;
+
+		for (const handler of handlers) {
+			try {
+				const handlerResult = (await handler(event, ctx)) as PackageInstallEventResult | undefined;
+				if (handlerResult?.block) {
+					return { blocked: true, reason: handlerResult.reason, errors };
+				}
+			} catch (error) {
+				errors.push({
+					extensionPath: ext.path,
+					event: event.type,
+					error: error instanceof Error ? error.message : String(error),
+					stack: error instanceof Error ? error.stack : undefined,
+				});
+			}
+		}
+	}
+	return { blocked: false, errors };
 }
 
 const noOpUIContext: ExtensionUIContext = {

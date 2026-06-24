@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createExtensionRuntime, discoverAndLoadExtensions, loadExtensions } from "../src/core/extensions/loader.ts";
-import { ExtensionRunner, emitProjectTrustEvent } from "../src/core/extensions/runner.ts";
+import { ExtensionRunner, emitPackageInstallEvent, emitProjectTrustEvent } from "../src/core/extensions/runner.ts";
 import type {
 	ExtensionActions,
 	ExtensionContextActions,
@@ -121,6 +121,116 @@ describe("ExtensionRunner", () => {
 			);
 
 			expect(result.result).toEqual({ trusted: "no", remember: true });
+			expect(result.errors).toEqual([]);
+		});
+	});
+
+	describe("package_install", () => {
+		const installCtx = {
+			cwd: tempDir,
+			mode: "tui" as const,
+			hasUI: false,
+			ui: {
+				select: async () => undefined,
+				confirm: async () => false,
+				input: async () => undefined,
+				notify: () => {},
+			},
+		};
+
+		it("allows the install when no handler blocks", async () => {
+			const extPath = path.join(extensionsDir, "allow.ts");
+			fs.writeFileSync(
+				extPath,
+				`export default function(pi) {
+  pi.on("package_install", () => ({ block: false }));
+}`,
+			);
+			const extensionsResult = await loadExtensions([extPath], tempDir);
+			const result = await emitPackageInstallEvent(
+				extensionsResult,
+				{
+					type: "package_install",
+					source: "npm:foo",
+					path: "/tmp/foo",
+					scope: "user",
+					packageType: "npm",
+					action: "install",
+				},
+				installCtx,
+			);
+			expect(result.blocked).toBe(false);
+			expect(result.errors).toEqual([]);
+		});
+
+		it("blocks the install when a handler returns block: true", async () => {
+			const extPath = path.join(extensionsDir, "block.ts");
+			fs.writeFileSync(
+				extPath,
+				`export default function(pi) {
+  pi.on("package_install", () => ({ block: true, reason: "infected" }));
+}`,
+			);
+			const extensionsResult = await loadExtensions([extPath], tempDir);
+			const result = await emitPackageInstallEvent(
+				extensionsResult,
+				{
+					type: "package_install",
+					source: "npm:foo",
+					path: "/tmp/foo",
+					scope: "user",
+					packageType: "npm",
+					action: "install",
+				},
+				installCtx,
+			);
+			expect(result.blocked).toBe(true);
+			expect(result.reason).toBe("infected");
+		});
+
+		it("treats a thrown handler as an error, not a block", async () => {
+			const extPath = path.join(extensionsDir, "throw.ts");
+			fs.writeFileSync(
+				extPath,
+				`export default function(pi) {
+  pi.on("package_install", () => { throw new Error("scanner crashed"); });
+}`,
+			);
+			const extensionsResult = await loadExtensions([extPath], tempDir);
+			const result = await emitPackageInstallEvent(
+				extensionsResult,
+				{
+					type: "package_install",
+					source: "npm:foo",
+					path: "/tmp/foo",
+					scope: "user",
+					packageType: "npm",
+					action: "install",
+				},
+				installCtx,
+			);
+			expect(result.blocked).toBe(false);
+			expect(result.errors).toHaveLength(1);
+			expect(result.errors[0].error).toBe("scanner crashed");
+		});
+
+		it("fires no events when no handler is registered", async () => {
+			const extPath = path.join(extensionsDir, "noop.ts");
+			fs.writeFileSync(extPath, `export default function(pi) {}`);
+			const extensionsResult = await loadExtensions([extPath], tempDir);
+			const result = await emitPackageInstallEvent(
+				extensionsResult,
+				{
+					type: "package_install",
+					source: "npm:foo",
+					path: "/tmp/foo",
+					scope: "user",
+					packageType: "npm",
+					action: "install",
+				},
+				installCtx,
+			);
+			expect(result.blocked).toBe(false);
 			expect(result.errors).toEqual([]);
 		});
 	});

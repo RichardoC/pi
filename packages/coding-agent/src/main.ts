@@ -643,6 +643,14 @@ export async function main(args: string[], options?: MainOptions) {
 							projectTrustByCwd.set(cwd, trusted);
 							return trusted;
 						},
+						packageInstallContext:
+							projectTrustContext ??
+							createProjectTrustContext({
+								cwd,
+								mode: isInitialRuntime ? trustPromptMode : appMode,
+								settingsManager: startupSettingsManager,
+								hasUI: isInitialRuntime && trustPromptMode === "interactive",
+							}),
 					}
 				: undefined,
 			resourceLoaderOptions: {

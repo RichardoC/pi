@@ -524,6 +524,48 @@ export type ProjectTrustHandler = (
 	ctx: ProjectTrustContext,
 ) => Promise<ProjectTrustEventResult> | ProjectTrustEventResult;
 
+/**
+ * Fired after a package's files are written to disk (and its dependencies installed)
+ * but before the install/upgrade is considered complete. Extensions can inspect or
+ * scan the directory and block the install by returning `{ block: true }`.
+ *
+ * Only user/global and CLI `-e` extensions participate, because project-local
+ * extensions are not loaded until after package resolution and the package being
+ * installed may be the one that provides them. This mirrors `project_trust`.
+ */
+export interface PackageInstallEvent {
+	type: "package_install";
+	/** Package source string as configured (e.g. `npm:@foo/bar@1.0.0`, `git:github.com/user/repo@v1`). */
+	source: string;
+	/** Absolute path to the freshly installed/updated package directory on disk. */
+	path: string;
+	/** Install scope. `"temporary"` for `-e` / `--extension` try-out installs. */
+	scope: "user" | "project" | "temporary";
+	/** Source type. */
+	packageType: "npm" | "git";
+	/** `"install"` for a fresh install or clone, `"update"` for a ref reconciliation/upgrade. */
+	action: "install" | "update";
+}
+
+export interface PackageInstallEventResult {
+	/** Block the install. The installed files are removed and the install/upgrade fails. */
+	block?: boolean;
+	/** Reason included in the error when `block` is true. */
+	reason?: string;
+}
+
+export interface PackageInstallContext {
+	cwd: string;
+	mode: ExtensionMode;
+	hasUI: boolean;
+	ui: Pick<ExtensionUIContext, "select" | "confirm" | "input" | "notify">;
+}
+
+export type PackageInstallHandler = (
+	event: PackageInstallEvent,
+	ctx: PackageInstallContext,
+) => Promise<PackageInstallEventResult | undefined> | PackageInstallEventResult | undefined;
+
 /** Fired after session_start to allow extensions to provide additional resource paths. */
 export interface ResourcesDiscoverEvent {
 	type: "resources_discover";
@@ -1013,7 +1055,8 @@ export type ExtensionEvent =
 	| UserBashEvent
 	| InputEvent
 	| ToolCallEvent
-	| ToolResultEvent;
+	| ToolResultEvent
+	| PackageInstallEvent;
 
 // ============================================================================
 // Event Results
@@ -1131,6 +1174,7 @@ export interface ExtensionAPI {
 	// =========================================================================
 
 	on(event: "project_trust", handler: ProjectTrustHandler): void;
+	on(event: "package_install", handler: PackageInstallHandler): void;
 	on(event: "resources_discover", handler: ExtensionHandler<ResourcesDiscoverEvent, ResourcesDiscoverResult>): void;
 	on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): void;
 	on(
